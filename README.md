@@ -2,6 +2,8 @@
 
 A Next.js 14 app-router quiz with Supabase email/password auth, varied multi-move mate puzzles, an instant qualitative result, and a $10 Gumroad license unlock for the full breakdown.
 
+![Sign-in page of the quiz](docs/home.webp)
+
 ## Requirements
 
 - Node.js 18.17 or newer
