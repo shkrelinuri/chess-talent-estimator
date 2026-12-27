@@ -207,9 +207,6 @@ code { padding: 2px 4px; border-radius: 4px; background: var(--surface-muted); c
 .license-form label { display: block; margin: 0 0 6px; color: var(--muted); font-size: 12px; text-align: left; }
 .license-entry { display: flex; gap: 7px; }
 .license-entry input { height: 37px; font-size: 12.5px; }
-.preview-access { display: grid; justify-items: center; gap: 5px; margin-top: 8px; }
-.preview-access .secondary-button { min-height: 33px; font-size: 12.5px; }
-.preview-access > span { color: var(--muted); font-size: 12px; }
 .retake-button { display: flex; margin: 16px auto 0; }
 
 @media (prefers-color-scheme: dark) {

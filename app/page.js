@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Chess } from '../lib/chess';
 import { puzzles } from '../lib/puzzles';
 import { basePath, isDemo } from '../lib/demo';
+import { QUIZ_LENGTH, getVerdict } from '../lib/score';
 import { isCorrectMove, solutionFrom, toMove } from '../lib/solution';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
@@ -11,38 +12,10 @@ const REPLY_DELAY = 420;
 const SOLUTION_DELAY = 900;
 const promotionNames = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
 const promotionOrder = ['q', 'r', 'b', 'n'];
-const QUIZ_LENGTH = 10;
-const difficultyWeight = { easy: 1, medium: 1.25, hard: 1.5 };
-const patternLabels = {
-  backRankMate: 'Back-rank mate',
-  discoveredAttack: 'Discovered attack',
-  doubleCheck: 'Double check',
-  hangingPiece: 'Hanging piece',
-  smotheredMate: 'Smothered mate',
-  trappedPiece: 'Trapped piece',
-  xRayAttack: 'X-ray attack',
-};
-const patternPracticeTips = {
-  attraction: 'Look for a forcing move that pulls a defender away from an important square.',
-  backRankMate: 'Check the king’s escape squares and whether its own pawns block the back rank.',
-  clearance: 'Ask whether moving one piece can open a line for another attacker.',
-  discoveredAttack: 'Look for a piece that can move with tempo while uncovering an attack behind it.',
-  doubleCheck: 'When two pieces can give check together, first map the king’s legal escapes.',
-  fork: 'Scan for a single move that attacks two valuable targets at once.',
-  hangingPiece: 'Before calculating checks, identify undefended pieces and forcing captures.',
-  interference: 'Look for a move that cuts the line between a defender and the piece it protects.',
-  mate: 'Start with checks, then count every legal king escape and capture.',
-  pin: 'Check whether a piece is tied to the king or a more valuable piece behind it.',
-  promotion: 'Include pawn promotions among your candidate moves, especially with check.',
-  sacrifice: 'After a sacrifice, enumerate forcing checks and captures before judging the material.',
-  skewer: 'Look for a line attack where the more valuable piece must move first.',
-  smotheredMate: 'When the king is boxed in by its own pieces, search for forcing knight checks.',
-  trappedPiece: 'Check whether the opponent’s valuable piece has safe squares after a forcing move.',
-  xRayAttack: 'Trace rook, bishop, and queen lines through pieces to spot hidden follow-up attacks.',
-  zugzwang: 'Compare the position after each quiet move; sometimes every legal move worsens defense.',
-};
-const patternCatalog = [...new Set(puzzles.map((puzzle) => puzzle.pattern))]
-  .map((key) => ({ key, name: patternLabels[key] ?? key.replace(/([A-Z])/g, ' $1').replace(/^./, (letter) => letter.toUpperCase()) }));
+async function authHeaders() {
+  const { data } = await supabase.auth.getSession();
+  return { 'Content-Type': 'application/json', Authorization: `Bearer ${data.session?.access_token ?? ''}` };
+}
 
 function makeQuizSet(excludedIds = []) {
   const shuffled = (values) => {
@@ -72,25 +45,6 @@ function makeQuizSet(excludedIds = []) {
     picked.push(...shuffled(puzzles.filter((puzzle) => !selectedIds.has(puzzle.id))).slice(0, remaining));
   }
   return shuffled(picked);
-}
-
-function getAssessment(results) {
-  const totalWeight = results.reduce((sum, result) => sum + difficultyWeight[result.difficulty], 0);
-  const earned = results.reduce((sum, result) => {
-    if (!result.correct) return sum;
-    const speedFactor = Math.max(0.55, Math.min(1, 1.15 - result.elapsedMs / 90000));
-    return sum + difficultyWeight[result.difficulty] * speedFactor;
-  }, 0);
-  const score = Math.round((earned / totalWeight) * 100);
-  let verdict = 'A thoughtful start, with tactical patterns to build on.';
-  if (score >= 85) verdict = 'Sharp tactical eye, with a knack for spotting the key finish.';
-  else if (score >= 65) verdict = 'Good pattern sense, with a few chances still hiding in plain sight.';
-  else if (score >= 40) verdict = 'Promising instincts, and more puzzle practice will sharpen your reads.';
-  if (score >= 85) return { score, verdict, rating: '1600-1800 range' };
-  if (score >= 65) return { score, verdict, rating: '1400-1600 range' };
-  if (score >= 45) return { score, verdict, rating: '1200-1400 range' };
-  if (score >= 25) return { score, verdict, rating: '900-1100 range' };
-  return { score, verdict, rating: 'Below 900 range' };
 }
 
 function getSquareName(row, column) {
@@ -189,6 +143,8 @@ export default function Home() {
   const [user, setUser] = useState(null);
   const [authLoaded, setAuthLoaded] = useState(isDemo);
   const [unlocked, setUnlocked] = useState(false);
+  const [breakdown, setBreakdown] = useState(null);
+  const [breakdownError, setBreakdownError] = useState('');
   const [unlockChecked, setUnlockChecked] = useState(false);
   const [quiz, setQuiz] = useState(null);
   const [step, setStep] = useState(0);
@@ -284,11 +240,42 @@ export default function Home() {
 
   useEffect(() => {
     if (isDemo || results.length !== QUIZ_LENGTH) return;
-    fetch('/api/verify-license')
+    fetch(`${basePath}/api/verify-license`)
       .then((response) => response.ok ? response.json() : null)
       .then((payload) => { if (payload?.purchaseUrl) setGumroadUrl(payload.purchaseUrl); })
       .catch(() => {});
   }, [results.length]);
+
+  // The paid breakdown is worked out on the server, which checks the unlock first.
+  // Only the free demo builds it in the browser.
+  async function loadBreakdown() {
+    setBreakdownError('');
+    const answers = results.map(({ puzzleId, correct, elapsedMs }) => ({ puzzleId, correct, elapsedMs }));
+    try {
+      if (process.env.NEXT_PUBLIC_DEMO === 'true') {
+        const { getBreakdown } = await import('../lib/breakdown');
+        setBreakdown(getBreakdown(answers));
+        return;
+      }
+      const response = await fetch(`${basePath}/api/breakdown`, {
+        method: 'POST',
+        headers: await authHeaders(),
+        body: JSON.stringify({ answers }),
+      });
+      const payload = await response.json();
+      if (response.status === 403) setUnlocked(false);
+      if (!response.ok) throw new Error(payload.error);
+      setBreakdown(payload.breakdown);
+    } catch (caught) {
+      setBreakdownError(caught.message || 'Could not load your breakdown.');
+    }
+  }
+
+  useEffect(() => {
+    if (unlocked && results.length === QUIZ_LENGTH && step >= QUIZ_LENGTH) loadBreakdown();
+    else setBreakdown(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unlocked, results, step]);
 
   async function signOut() {
     if (supabase) await supabase.auth.signOut();
@@ -319,6 +306,7 @@ export default function Home() {
     setElapsed(0);
   }
 
+  const finished = Boolean(quiz) && step >= QUIZ_LENGTH && results.length === QUIZ_LENGTH;
   const currentPuzzle = quiz?.[step];
   const boardFlipped = currentPuzzle?.sideToMove === 'b';
   let position = null;
@@ -471,20 +459,13 @@ export default function Home() {
     setLicenseError('');
     setLicenseSuccess(false);
     try {
-      const verification = await fetch('/api/verify-license', {
+      const response = await fetch(`${basePath}/api/verify-license`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await authHeaders(),
         body: JSON.stringify({ licenseKey }),
       });
-      const payload = await verification.json();
-      if (!verification.ok || !payload.valid) throw new Error(payload.error || 'This key could not be verified.');
-      const { error } = await supabase.from('unlocked_users').upsert({
-        user_id: user.id,
-        unlocked: true,
-        license_key: licenseKey.trim(),
-        unlocked_at: new Date().toISOString(),
-      });
-      if (error) throw error;
+      const payload = await response.json();
+      if (!response.ok || !payload.unlocked) throw new Error(payload.error || 'This key could not be verified.');
       setUnlocked(true);
       setLicenseSuccess(true);
     } catch (caught) {
@@ -521,29 +502,6 @@ export default function Home() {
     );
   }
 
-  const assessment = step >= QUIZ_LENGTH && results.length === QUIZ_LENGTH ? getAssessment(results) : null;
-  const patternStats = patternCatalog.map((pattern) => {
-    const attempts = results.filter((result) => result.pattern === pattern.key);
-    const correct = attempts.filter((result) => result.correct).length;
-    return { ...pattern, attempts: attempts.length, correct, accuracy: attempts.length ? correct / attempts.length : 0 };
-  });
-  const strengths = [...patternStats]
-    .filter((pattern) => pattern.accuracy > 0.5)
-    .sort((a, b) => b.accuracy - a.accuracy || b.attempts - a.attempts)
-    .slice(0, 3);
-  const improvementAreas = [...patternStats]
-    .filter((pattern) => pattern.attempts && pattern.correct < pattern.attempts)
-    .sort((a, b) => a.accuracy - b.accuracy || b.attempts - a.attempts)
-    .slice(0, 3);
-  const difficultyStats = ['easy', 'medium', 'hard'].map((difficulty) => {
-    const attempts = results.filter((result) => result.difficulty === difficulty);
-    return {
-      difficulty,
-      attempts: attempts.length,
-      correct: attempts.filter((result) => result.correct).length,
-    };
-  });
-
   return (
     <main className="app-shell">
       <header className="site-header">
@@ -553,7 +511,7 @@ export default function Home() {
 
       {!unlockChecked ? <div className="loading panel">Checking your access…</div> : null}
 
-      {unlockChecked && !assessment && currentPuzzle && (
+      {unlockChecked && !finished && currentPuzzle && (
         <section className="quiz-layout panel">
           <div className="quiz-main">
             <div className="quiz-topline">
@@ -630,50 +588,52 @@ export default function Home() {
         </section>
       )}
 
-      {unlockChecked && quiz && assessment && (
+      {unlockChecked && finished && (
         <section className="panel result-panel">
           <div className="eyebrow">YOUR CHESS PROFILE</div>
-          <div className="result-heading-row"><h1>{getAssessment(results).verdict}</h1><span className="result-spark">✳</span></div>
-          <p className="muted result-copy">A quick read from ten tactical positions. Your full pattern breakdown is below.</p>
+          <div className="result-heading-row"><h1>{getVerdict(results)}</h1><span className="result-spark">✳</span></div>
+          <p className="muted result-copy">A quick read from ten tactical positions. {unlocked ? 'Your full pattern breakdown is below.' : 'Unlock the full pattern breakdown below.'}</p>
           <div className="result-summary"><div><strong>{results.filter((result) => result.correct).length}<small> / {QUIZ_LENGTH}</small></strong><span>positions solved</span></div><div><strong>{Math.round(results.reduce((sum, result) => sum + result.elapsedMs, 0) / results.length / 1000)}<small>s</small></strong><span>average solve time</span></div><div><strong>{new Set(results.filter((result) => result.correct).map((result) => result.difficulty)).size}<small> / 3</small></strong><span>difficulty levels cleared</span></div></div>
           <section className={`breakdown-card${unlocked ? ' is-unlocked' : ''}`}>
-            {unlocked ? (
+            {unlocked && !breakdown ? (
+              <div className="loading">{breakdownError ? <>{breakdownError} <button className="text-button" type="button" onClick={loadBreakdown}>Try again</button></> : 'Working out your breakdown…'}</div>
+            ) : unlocked ? (
               <>
                 <div className="breakdown-header"><div><div className="eyebrow">FULL BREAKDOWN</div><h2>Your tactical profile</h2></div>{!isDemo && <span className="unlocked-badge">UNLOCKED</span>}</div>
-                <div className="rating-band"><span>Estimated rating band</span><strong>{assessment.rating}</strong><small>Directional estimate from a short puzzle sample, not a formal rating.</small></div>
+                <div className="rating-band"><span>Estimated rating band</span><strong>{breakdown.rating}</strong><small>Directional estimate from a short puzzle sample, not a formal rating.</small></div>
                 <div className="profile-insights">
                   <section className="profile-insight strengths-insight">
                     <h3>Strengths</h3>
-                    {strengths.length ? (
-                      <ul>{strengths.map((pattern) => (
+                    {breakdown.strengths.length ? (
+                      <ul>{breakdown.strengths.map((pattern) => (
                         <li key={pattern.key}>
                           <div className="insight-result"><strong>{pattern.name}</strong><span>{pattern.correct}/{pattern.attempts} solved · {Math.round(pattern.accuracy * 100)}%</span></div>
-                          <p>{patternPracticeTips[pattern.key] ?? `You found the key idea in ${pattern.name.toLowerCase()} puzzles.`}</p>
+                          <p>{pattern.tip}</p>
                         </li>
                       ))}</ul>
                     ) : <p className="insight-empty">No clear pattern strength yet. Keep working through the lines and look for recurring ideas.</p>}
                   </section>
                   <section className="profile-insight focus-insight">
                     <h3>Areas to work on</h3>
-                    {improvementAreas.length ? (
-                      <ul>{improvementAreas.map((pattern) => (
+                    {breakdown.improvementAreas.length ? (
+                      <ul>{breakdown.improvementAreas.map((pattern) => (
                         <li key={pattern.key}>
                           <div className="insight-result"><strong>{pattern.name}</strong><span>{pattern.correct}/{pattern.attempts} solved · {Math.round(pattern.accuracy * 100)}%</span></div>
-                          <p>{patternPracticeTips[pattern.key] ?? `Slow down and check forcing moves in ${pattern.name.toLowerCase()} positions.`}</p>
+                          <p>{pattern.tip}</p>
                         </li>
                       ))}</ul>
                     ) : <p className="insight-empty">You solved every tested pattern in this set. More puzzles are needed to identify a specific practice area.</p>}
                   </section>
                 </div>
                 <div className="pattern-heading"><h3>Results by difficulty</h3><span>solved / attempted</span></div>
-                <div className="difficulty-results">{difficultyStats.map((item) => (
+                <div className="difficulty-results">{breakdown.difficulties.map((item) => (
                   <div className="difficulty-result" key={item.difficulty}>
                     <span className="difficulty-name"><i className="difficulty-dot" data-level={item.difficulty} />{item.difficulty}</span>
                     <strong>{item.correct}<small> / {item.attempts}</small></strong>
                   </div>
                 ))}</div>
                 <div className="pattern-heading"><h3>Pattern read</h3><span>From this set</span></div>
-                <div className="pattern-list">{patternStats.filter((pattern) => pattern.attempts).map((pattern) => (
+                <div className="pattern-list">{breakdown.patterns.map((pattern) => (
                   <div className="pattern-row" key={pattern.name}>
                     <span>{pattern.name}</span>
                     <span className="pattern-meter"><i style={{ width: `${pattern.accuracy * 100}%` }} /></span>
@@ -687,9 +647,9 @@ export default function Home() {
               <>
                 <div className="blurred-content" aria-hidden="true">
                   <div className="breakdown-header"><div><div className="eyebrow">FULL BREAKDOWN</div><h2>Your tactical profile</h2></div><span className="lock-symbol">▣</span></div>
-                  <div className="rating-band"><span>Estimated rating band</span><strong>{assessment.rating}</strong><small>Directional estimate from a short puzzle sample.</small></div>
+                  <div className="rating-band"><span>Estimated rating band</span><strong>0000-0000 range</strong><small>Directional estimate from a short puzzle sample.</small></div>
                   <div className="pattern-heading"><h3>Pattern read</h3><span>From this set</span></div>
-                  {patternStats.slice(0, 4).map((pattern) => <div className="pattern-row" key={pattern.name}><span>{pattern.name}</span><span className="pattern-meter"><i style={{ width: `${pattern.attempts ? (pattern.correct / pattern.attempts) * 100 : 34}%` }} /></span><strong>{pattern.attempts ? `${pattern.correct}/${pattern.attempts}` : '—'}</strong></div>)}
+                  {['Back-rank mate', 'Sacrifice', 'Smothered mate'].map((name) => <div className="pattern-row" key={name}><span>{name}</span><span className="pattern-meter"><i style={{ width: '50%' }} /></span><strong>0/0</strong></div>)}
                 </div>
                 <div className="unlock-overlay">
                   <span className="lock-round">▣</span>
@@ -702,12 +662,6 @@ export default function Home() {
                     {licenseError && <p className="inline-message error" role="alert">{licenseError}</p>}
                     {licenseSuccess && <p className="inline-message" role="status">Breakdown unlocked.</p>}
                   </form>
-                  {process.env.NODE_ENV !== 'production' && (
-                    <div className="preview-access">
-                      <button className="secondary-button" type="button" onClick={() => setUnlocked(true)}>Preview breakdown</button>
-                      <span>Local preview only. This does not save an unlock.</span>
-                    </div>
-                  )}
                 </div>
               </>
             )}

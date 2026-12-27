@@ -8,6 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "test": "node --test tests/*.test.mjs",
     "check:puzzles": "node scripts/verify-puzzles.mjs && node scripts/test-solution.mjs"
   },
   "dependencies": {

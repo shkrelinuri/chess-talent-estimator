@@ -28,13 +28,15 @@ Copy `.env.example` to `.env.local`, then fill in:
 ```env
 NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your-supabase-publishable-key
+SUPABASE_SECRET_KEY=your-supabase-secret-key
 NEXT_PUBLIC_CONTACT_EMAIL=you@example.com
 RESEND_API_KEY=re_your_api_key
 CONTACT_FROM_EMAIL=Chess Talent Estimator <contact@your-verified-domain.com>
 GUMROAD_PRODUCT_PERMALINK=your-gumroad-product-permalink
+GUMROAD_PRODUCT_ID=your-gumroad-product-id
 ```
 
-`GUMROAD_PRODUCT_PERMALINK` is the product's Gumroad permalink, not its full URL. It is only used server-side for checkout links and license verification.
+`GUMROAD_PRODUCT_PERMALINK` is the product's Gumroad permalink, not its full URL. It builds the checkout link. `GUMROAD_PRODUCT_ID` checks license keys, and Gumroad requires it for products created since January 9, 2023. `SUPABASE_SECRET_KEY` lets the server save unlocks. Keep it on the server and never give it a `NEXT_PUBLIC_` name.
 
 In the Supabase SQL Editor, run [`supabase/schema.sql`](supabase/schema.sql). In Supabase Authentication, enable Email auth and configure the site's local and production redirect URLs. For local development, allow `http://localhost:3000/**`.
 
@@ -47,8 +49,6 @@ npm run dev
 ```
 
 Open http://localhost:3000. Create an account or sign in to start the ten-puzzle quiz.
-
-In local development, the locked results card includes a **Preview breakdown** button for testing. It changes only the current page state and does not create a Gumroad key or persist an unlock; it is omitted from production builds.
 
 ## Demo build
 
@@ -70,7 +70,10 @@ npm run build
 ## App structure
 
 - `app/page.js`: auth gate, interactive board, scoring, result profile, and key redemption
-- `app/api/verify-license/route.server.js`: server-side Gumroad checkout URL and license verification
+- `app/api/verify-license/route.server.js`: checkout link, license check and unlock
+- `app/api/breakdown/route.server.js`: the paid breakdown, for unlocked accounts only
+- `lib/unlock-server.js`: session, Supabase and Gumroad checks used by both routes
+- `lib/breakdown.js`: rating band and pattern results
 - `lib/solution.js`: move checking and solution lines
 - `lib/puzzles.js`: public puzzle collection export
 - `lib/lichess-puzzles.js`: curated, verified CC0 puzzle data and solution lines
@@ -78,9 +81,13 @@ npm run build
 - `lib/supabase.js`: browser Supabase client
 - `supabase/schema.sql`: unlock table and row-level policies
 
-## Known limit
+## How the paid unlock is protected
 
-The browser writes the unlock row after the license is checked, and row-level security only limits it to the signed-in user's own row. A technical user could unlock their own account without paying. Before selling licenses, move that write to a server route that uses a server-only Supabase key.
+- The server checks the license key with Gumroad and saves the unlock. Users can only read their own row in `unlocked_users`.
+- Each key works for one account. Refunded and charged-back keys are refused, also after they were used.
+- The rating and pattern breakdown are worked out in `/api/breakdown`, which checks the unlock first. The locked page only holds placeholder values.
+
+`npm test` covers these rules with stand-ins for Supabase and Gumroad.
 
 ## Quiz interpretation
 
