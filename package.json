@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "check:puzzles": "node scripts/verify-puzzles.mjs"
+    "check:puzzles": "node scripts/verify-puzzles.mjs && node scripts/test-solution.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.1",

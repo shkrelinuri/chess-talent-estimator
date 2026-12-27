@@ -3,12 +3,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Chess } from '../lib/chess';
 import { puzzles } from '../lib/puzzles';
+import { basePath, isDemo } from '../lib/demo';
+import { isCorrectMove, solutionFrom, toMove } from '../lib/solution';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
-const pieceGlyphs = {
-  w: { k: '♔', q: '♕', r: '♖', b: '♗', n: '♘', p: '♙' },
-  b: { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' },
-};
+const REPLY_DELAY = 420;
+const SOLUTION_DELAY = 900;
 const promotionNames = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
 const promotionOrder = ['q', 'r', 'b', 'n'];
 const QUIZ_LENGTH = 10;
@@ -97,6 +97,34 @@ function getSquareName(row, column) {
   return `${String.fromCharCode(97 + column)}${8 - row}`;
 }
 
+function Piece({ color, type }) {
+  return <img className="piece" src={`${basePath}/pieces/${color}${type.toUpperCase()}.svg`} alt="" draggable={false} />;
+}
+
+function DemoCredit() {
+  return (
+    <>Built by <a href="https://shkrelinuri.github.io/portfolio/">Nuri Shkreli</a> · <a href="https://github.com/shkrelinuri/chess-talent-estimator">View the code</a></>
+  );
+}
+
+function StartPanel({ onStart }) {
+  return (
+    <section className="auth-card panel start-card" aria-labelledby="start-heading">
+      <div className="start-pieces" aria-hidden="true">{['k', 'q', 'r', 'b', 'n'].map((type) => <span key={type}><Piece color="w" type={type} /></span>)}</div>
+      <div className="eyebrow">TEN CHECKMATE PUZZLES</div>
+      <h1 id="start-heading">How sharp is your tactical eye?</h1>
+      <p className="muted auth-copy">Find the forced mate in ten real game positions. At the end you get an estimated rating band and a breakdown of what you solved.</p>
+      <ul className="start-facts">
+        <li><strong>4 easy</strong>mate in 1</li>
+        <li><strong>4 medium</strong>mate in 2 or 3</li>
+        <li><strong>2 hard</strong>mate in 4+</li>
+      </ul>
+      <button className="primary-button full-button" type="button" onClick={onStart}>Start the quiz <span aria-hidden="true">→</span></button>
+      <p className="fine-print">No account needed. Every round picks new positions.</p>
+    </section>
+  );
+}
+
 function AuthPanel() {
   const [mode, setMode] = useState('signin');
   const [name, setName] = useState('');
@@ -159,7 +187,7 @@ function AuthPanel() {
 
 export default function Home() {
   const [user, setUser] = useState(null);
-  const [authLoaded, setAuthLoaded] = useState(false);
+  const [authLoaded, setAuthLoaded] = useState(isDemo);
   const [unlocked, setUnlocked] = useState(false);
   const [unlockChecked, setUnlockChecked] = useState(false);
   const [quiz, setQuiz] = useState(null);
@@ -178,7 +206,16 @@ export default function Home() {
   const [licenseError, setLicenseError] = useState('');
   const [licenseSuccess, setLicenseSuccess] = useState(false);
   const [gumroadUrl, setGumroadUrl] = useState('');
+  const [replying, setReplying] = useState(false);
   const puzzleStartedAt = useRef(Date.now());
+  const timers = useRef([]);
+
+  function clearTimers() {
+    timers.current.forEach((timer) => window.clearTimeout(timer));
+    timers.current = [];
+  }
+
+  useEffect(() => clearTimers, []);
 
   useEffect(() => {
     if (!supabase) {
@@ -199,6 +236,11 @@ export default function Home() {
   useEffect(() => {
     let active = true;
     async function checkUnlock() {
+      if (isDemo) {
+        setUnlocked(true);
+        setUnlockChecked(true);
+        return;
+      }
       if (!user || !supabase) {
         setUnlocked(false);
         setUnlockChecked(Boolean(!user));
@@ -241,7 +283,7 @@ export default function Home() {
   }, [quiz, step, feedback]);
 
   useEffect(() => {
-    if (results.length !== QUIZ_LENGTH) return;
+    if (isDemo || results.length !== QUIZ_LENGTH) return;
     fetch('/api/verify-license')
       .then((response) => response.ok ? response.json() : null)
       .then((payload) => { if (payload?.purchaseUrl) setGumroadUrl(payload.purchaseUrl); })
@@ -249,13 +291,20 @@ export default function Home() {
   }, [results.length]);
 
   async function signOut() {
-    await supabase.auth.signOut();
+    if (supabase) await supabase.auth.signOut();
+    clearTimers();
+    setUser(null);
     setQuiz(null);
     setResults([]);
+    setFeedback(null);
+    setReplying(false);
+    setSelectedSquare(null);
+    setElapsed(0);
   }
 
   function beginNewQuiz() {
     const nextQuiz = makeQuizSet(quiz?.map((puzzle) => puzzle.id) ?? []);
+    clearTimers();
     setQuiz(nextQuiz);
     setStep(0);
     setResults([]);
@@ -284,16 +333,14 @@ export default function Home() {
   }
 
   function attemptMove(from, to, promotion) {
-    if (!currentPuzzle || feedback || !position) return;
+    if (!currentPuzzle || feedback || replying || !position) return;
     const candidate = position.moves({ square: from, verbose: true }).find((move) =>
       move.to === to && (move.promotion ?? '') === (promotion ?? ''),
     );
     if (!candidate) return;
     setPendingPromotion(null);
     const uci = `${candidate.from}${candidate.to}${candidate.promotion || ''}`;
-    const correct = currentPuzzle.solution
-      ? currentPuzzle.solution[solutionIndex] === uci
-      : currentPuzzle.acceptedFirstMoves.includes(uci);
+    const correct = isCorrectMove(currentPuzzle, boardFen, solutionIndex, uci);
     const elapsedMs = Date.now() - puzzleStartedAt.current;
     const played = new Chess(boardFen);
     const playerMove = played.move({ from: candidate.from, to: candidate.to, promotion: candidate.promotion });
@@ -310,23 +357,24 @@ export default function Home() {
         pattern: currentPuzzle.pattern,
       }]);
       setMovePrompt('');
-      setFeedback({ correct: false, move: uci });
+      const line = solutionFrom(currentPuzzle, boardFen, solutionIndex);
+      setFeedback({ correct: false, move: playerMove.san, line: line.map((move) => move.san) });
+      // Take the wrong move back, then play the winning line on the board.
+      const startFen = boardFen;
+      timers.current = [
+        window.setTimeout(() => { setBoardFen(startFen); setLastMove(null); }, SOLUTION_DELAY),
+        ...line.map((move, index) => window.setTimeout(() => {
+          setBoardFen(move.fen);
+          setLastMove({ from: move.from, to: move.to });
+        }, SOLUTION_DELAY * (index + 2))),
+      ];
       return;
     }
 
-    const solution = currentPuzzle.solution ?? [uci];
+    const { solution } = currentPuzzle;
     const solved = solutionIndex + 1 >= solution.length;
-    let lastPlayedMove = playerMove;
-    if (!solved && solution[solutionIndex + 1]) {
-      const reply = solution[solutionIndex + 1];
-      lastPlayedMove = played.move({
-        from: reply.slice(0, 2),
-        to: reply.slice(2, 4),
-        promotion: reply[4],
-      });
-    }
     setBoardFen(played.fen());
-    setLastMove({ from: lastPlayedMove.from, to: lastPlayedMove.to });
+    setLastMove({ from: playerMove.from, to: playerMove.to });
     if (solved) {
       setResults((previous) => [...previous, {
         puzzleId: currentPuzzle.id,
@@ -339,13 +387,20 @@ export default function Home() {
       setFeedback({ correct: true, move: uci });
     } else {
       const nextSolutionIndex = solutionIndex + 2;
-      setSolutionIndex(nextSolutionIndex);
+      setReplying(true);
+      timers.current = [window.setTimeout(() => {
+        const reply = played.move(toMove(solution[solutionIndex + 1]));
+        setBoardFen(played.fen());
+        setLastMove({ from: reply.from, to: reply.to });
+        setSolutionIndex(nextSolutionIndex);
+        setReplying(false);
+      }, REPLY_DELAY)];
       setMovePrompt(`Good move. Find move ${Math.floor(nextSolutionIndex / 2) + 1} of ${currentPuzzle.mateIn}.`);
     }
   }
 
   function handleSquareClick(square) {
-    if (!currentPuzzle || feedback || !position) return;
+    if (!currentPuzzle || feedback || replying || !position) return;
     if (pendingPromotion) {
       if (square === pendingPromotion.to) return;
       setPendingPromotion(null);
@@ -379,6 +434,7 @@ export default function Home() {
 
   function continueQuiz() {
     const nextStep = step + 1;
+    clearTimers();
     setFeedback(null);
     setSelectedSquare(null);
     setPendingPromotion(null);
@@ -397,6 +453,7 @@ export default function Home() {
 
   function retryPuzzle() {
     if (!currentPuzzle || feedback?.correct !== false) return;
+    clearTimers();
     setResults((previous) => previous.filter((result) => result.puzzleId !== currentPuzzle.id));
     setFeedback(null);
     setSelectedSquare(null);
@@ -441,10 +498,10 @@ export default function Home() {
     return <main className="app-shell"><div className="loading panel">Loading your board…</div></main>;
   }
 
-  if (!isSupabaseConfigured) {
+  if (!isSupabaseConfigured && !isDemo) {
     return (
       <main className="app-shell">
-        <header className="site-header"><div className="brand-mark">♞</div><span>Chess Talent Estimator</span></header>
+        <header className="site-header"><div className="brand-lockup"><div className="brand-mark">♞</div><span>Chess Talent Estimator</span></div></header>
         <section className="panel setup-panel">
           <div className="eyebrow">SETUP REQUIRED</div>
           <h1>Connect your Supabase project</h1>
@@ -457,21 +514,21 @@ export default function Home() {
   if (!user) {
     return (
       <main className="app-shell">
-        <header className="site-header"><div className="brand-mark">♞</div><span>Chess Talent Estimator</span></header>
-        <AuthPanel />
-        <footer className="page-footer">Ten positions. One quick read. No rating pressure.</footer>
+        <header className="site-header"><div className="brand-lockup"><div className="brand-mark">♞</div><span>Chess Talent Estimator</span></div></header>
+        {isDemo ? <StartPanel onStart={() => setUser({ id: 'guest' })} /> : <AuthPanel />}
+        <footer className="page-footer">{isDemo ? <DemoCredit /> : 'Ten positions. One quick read. No rating pressure.'}</footer>
       </main>
     );
   }
 
-  const assessment = results.length === QUIZ_LENGTH ? getAssessment(results) : null;
+  const assessment = step >= QUIZ_LENGTH && results.length === QUIZ_LENGTH ? getAssessment(results) : null;
   const patternStats = patternCatalog.map((pattern) => {
     const attempts = results.filter((result) => result.pattern === pattern.key);
     const correct = attempts.filter((result) => result.correct).length;
     return { ...pattern, attempts: attempts.length, correct, accuracy: attempts.length ? correct / attempts.length : 0 };
   });
   const strengths = [...patternStats]
-    .filter((pattern) => pattern.attempts && pattern.correct)
+    .filter((pattern) => pattern.accuracy > 0.5)
     .sort((a, b) => b.accuracy - a.accuracy || b.attempts - a.attempts)
     .slice(0, 3);
   const improvementAreas = [...patternStats]
@@ -491,7 +548,7 @@ export default function Home() {
     <main className="app-shell">
       <header className="site-header">
         <div className="brand-lockup"><div className="brand-mark">♞</div><span>Chess Talent Estimator</span></div>
-        <button className="text-button" onClick={signOut}>Sign out</button>
+        <button className="text-button" onClick={signOut}>{isDemo ? 'Quit' : 'Sign out'}</button>
       </header>
 
       {!unlockChecked ? <div className="loading panel">Checking your access…</div> : null}
@@ -504,7 +561,7 @@ export default function Home() {
               <div className="puzzle-count">{step + 1}<span> / {QUIZ_LENGTH}</span></div>
             </div>
             <div className="progress-track" aria-label={`Puzzle ${step + 1} of ${QUIZ_LENGTH}`}><span style={{ width: `${((step + 1) / QUIZ_LENGTH) * 100}%` }} /></div>
-            <div className="puzzle-meta"><span className="difficulty-dot" data-level={currentPuzzle.difficulty} />{currentPuzzle.difficulty} <span className="meta-divider">·</span> Mate in {currentPuzzle.mateIn}</div>
+            <div className="puzzle-meta"><span className="difficulty-dot" data-level={currentPuzzle.difficulty} /><span className="difficulty-label">{currentPuzzle.difficulty}</span> <span className="meta-divider">·</span> Mate in {currentPuzzle.mateIn}</div>
             <div className="board-wrap">
               <div className="chessboard" role="grid" aria-label="Chessboard. Select a piece, then its destination square.">
                 {(position?.board() || []).map((row, rowIndex, board) => {
@@ -526,7 +583,7 @@ export default function Home() {
                       onClick={() => handleSquareClick(square)}
                       disabled={Boolean(feedback)}
                     >
-                      {piece && <span className={`piece ${piece.color === 'b' ? 'black-piece' : 'white-piece'}`}>{pieceGlyphs[piece.color][piece.type]}</span>}
+                      {piece && <Piece color={piece.color} type={piece.type} />}
                       {isLegalTarget && !piece && <span className="move-dot" />}
                       {isLegalTarget && piece && <span className="capture-ring" />}
                       {columnIndex === 0 && <span className="rank-label">{square[1]}</span>}
@@ -548,14 +605,14 @@ export default function Home() {
                     aria-label={`Promote to ${promotionNames[type]}`}
                     onClick={() => attemptMove(pendingPromotion.from, pendingPromotion.to, type)}
                   >
-                    <span className={`piece ${pendingPromotion.color === 'b' ? 'black-piece' : 'white-piece'}`} aria-hidden="true">{pieceGlyphs[pendingPromotion.color][type]}</span>
+                    <Piece color={pendingPromotion.color} type={type} />
                   </button>
                 ))}
                 <button className="promotion-cancel" type="button" onClick={() => setPendingPromotion(null)}>Cancel</button>
               </div>
             )}
             <div className="board-instruction" role="status">
-              {feedback ? (feedback.correct ? 'Correct. That is mate.' : 'Not the best move. The solution is shown.') : selectedSquare ? `Choose a destination for ${selectedSquare}.` : movePrompt || `Find mate in ${currentPuzzle.mateIn}. Select a piece to begin.`}
+              {feedback ? (feedback.correct ? 'Correct. That is mate.' : <>{feedback.move} is not the fastest mate. Solution: <strong>{feedback.line.join('  ')}</strong></>) : selectedSquare ? `Choose a destination for ${selectedSquare}.` : movePrompt || `${currentPuzzle.sideToMove === 'w' ? 'White' : 'Black'} to move. Find mate in ${currentPuzzle.mateIn}.`}
             </div>
             {feedback && (
               <div className="puzzle-actions">
@@ -582,7 +639,7 @@ export default function Home() {
           <section className={`breakdown-card${unlocked ? ' is-unlocked' : ''}`}>
             {unlocked ? (
               <>
-                <div className="breakdown-header"><div><div className="eyebrow">FULL BREAKDOWN</div><h2>Your tactical profile</h2></div><span className="unlocked-badge">UNLOCKED</span></div>
+                <div className="breakdown-header"><div><div className="eyebrow">FULL BREAKDOWN</div><h2>Your tactical profile</h2></div>{!isDemo && <span className="unlocked-badge">UNLOCKED</span>}</div>
                 <div className="rating-band"><span>Estimated rating band</span><strong>{assessment.rating}</strong><small>Directional estimate from a short puzzle sample, not a formal rating.</small></div>
                 <div className="profile-insights">
                   <section className="profile-insight strengths-insight">
@@ -616,14 +673,15 @@ export default function Home() {
                   </div>
                 ))}</div>
                 <div className="pattern-heading"><h3>Pattern read</h3><span>From this set</span></div>
-                <div className="pattern-list">{patternStats.map((pattern) => (
+                <div className="pattern-list">{patternStats.filter((pattern) => pattern.attempts).map((pattern) => (
                   <div className="pattern-row" key={pattern.name}>
                     <span>{pattern.name}</span>
-                    {pattern.attempts ? <><span className="pattern-meter"><i style={{ width: `${(pattern.correct / pattern.attempts) * 100}%` }} /></span><strong>{pattern.correct}/{pattern.attempts}</strong></> : <span className="not-tested">Not tested</span>}
+                    <span className="pattern-meter"><i style={{ width: `${pattern.accuracy * 100}%` }} /></span>
+                    <strong>{pattern.correct}/{pattern.attempts}</strong>
                   </div>
                 ))}</div>
                 <p className="profile-note">Pattern rates come from a small sample and are directional, not a complete rating of your chess.</p>
-                <a className="advice-link" href="/contact">Want to improve? Contact us for more <span aria-hidden="true">→</span></a>
+                {!isDemo && <a className="advice-link" href={`${basePath}/contact`}>Want to improve? Contact us for more <span aria-hidden="true">→</span></a>}
               </>
             ) : (
               <>
@@ -654,11 +712,26 @@ export default function Home() {
               </>
             )}
           </section>
-          <button className="text-button retake-button" onClick={beginNewQuiz}>Take another ten puzzles <span aria-hidden="true">↻</span></button>
+          <section className="review" aria-labelledby="review-heading">
+            <div className="pattern-heading"><h3 id="review-heading">Your ten positions</h3><span>open on Lichess</span></div>
+            <ol className="review-list">{quiz.map((puzzle) => {
+              const result = results.find((item) => item.puzzleId === puzzle.id);
+              return (
+                <li key={puzzle.id}>
+                  <a href={`https://lichess.org/training/${puzzle.id}`} target="_blank" rel="noreferrer">
+                    <span className={result?.correct ? 'review-mark solved' : 'review-mark missed'}>{result?.correct ? 'Solved' : 'Missed'}</span>
+                    <span>Mate in {puzzle.mateIn}</span>
+                    <span className="review-time">{Math.round((result?.elapsedMs ?? 0) / 1000)}s</span>
+                  </a>
+                </li>
+              );
+            })}</ol>
+          </section>
+          <button className="primary-button retake-button" onClick={beginNewQuiz}>Take another ten puzzles <span aria-hidden="true">↻</span></button>
         </section>
       )}
 
-      <footer className="page-footer">A small puzzle set is a snapshot, not a verdict.</footer>
+      <footer className="page-footer">{isDemo ? <DemoCredit /> : 'A small puzzle set is a snapshot, not a verdict.'}</footer>
     </main>
   );
 }
